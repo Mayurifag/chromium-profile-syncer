@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
@@ -25,6 +27,7 @@ from src import autostart
 from src.browser_monitor import BrowserMonitor
 from src.browsers import ALL_BROWSERS
 from src.dracula import PROFILE_ROW_STYLE, SMALL_MUTED
+from src.operations import remove_local_profile
 from src.settings._activity_log import ActivityLogWidget
 from src.settings._desktop_backup_buttons import DesktopBackupButtons
 from src.settings._helpers import (
@@ -67,8 +70,8 @@ _USAGE_NOTES_HTML = (
 
 class SettingsDialog(QDialog):
     settings_saved = Signal()
-    sync_requested = Signal()
-    apply_backup_requested = Signal(str, str)  # browser, profile
+    sync_requested = Signal(object)
+    apply_backup_requested = Signal(str, str, object)
 
     def __init__(
         self,
@@ -115,10 +118,8 @@ class SettingsDialog(QDialog):
             sync_toggle_buttons=self._sync_toggle_buttons,
             remove_profile_buttons=self._remove_profile_buttons,
             is_syncing=lambda: self._syncing,
-            set_syncing=self._set_syncing,
-            save_profiles_config=self._save_profiles_config,
-            refresh_apply_backup_enabled=self._refresh_apply_backup_enabled,
-            emit_apply_backup=lambda b, p: self.apply_backup_requested.emit(b, p),
+            displayed_folder=self._displayed_folder,
+            emit_apply_backup=self.apply_backup_requested.emit,
             remove_profile=self._do_remove_profile,
         )
 
@@ -222,7 +223,8 @@ class SettingsDialog(QDialog):
 
         self._desktop_buttons = DesktopBackupButtons(
             parent=self,
-            on_restored=self._refresh_for_folder,
+            displayed_folder=self._displayed_folder,
+            on_restored=self._refresh_profiles,
         )
         for btn in self._desktop_buttons.widgets():
             actions_row.addWidget(btn)
@@ -272,21 +274,37 @@ class SettingsDialog(QDialog):
     def on_sync_completed(self, success: bool) -> None:
         self._syncing = False
         self.setEnabled(True)
+        for browser, profile in self._profile_progress:
+            self.hide_profile_progress(browser, profile)
         self._refresh_apply_backup_enabled()
 
-    def _set_syncing(self, value: bool) -> None:
-        self._syncing = value
-
     def _on_folder_changed(self, text: str) -> None:
-        folder_text = text.strip()
-        if not folder_text or not (folder := Path(folder_text)).is_dir():
+        if not text or not (folder := Path(text)).is_dir():
             self._hide_profiles()
             if self._clean_btn:
                 self._clean_btn.setVisible(False)
             return
-        config_module.set_sync_folder(folder)
+        if not _sync_folder_has_data(folder):
+            self._refresh_profiles()
+            if initial := self._pick_initial_upload_profile():
+                self._do_initial_upload(folder, initial)
+            return
+        try:
+            config_module.set_sync_folder(folder)
+        except (OSError, ValueError) as exc:
+            self._refresh_profiles()
+            QMessageBox.warning(self, "Cannot change sync folder", str(exc))
+            return
         self.settings_saved.emit()
         self._refresh_for_folder(folder)
+
+    def _displayed_folder(self) -> Path | None:
+        text = self._folder_edit.text()
+        return Path(text) if text else None
+
+    def _show_folder(self, folder: Path | None) -> None:
+        with QSignalBlocker(self._folder_edit):
+            self._folder_edit.setText(str(folder) if folder else "")
 
     def _refresh_for_folder(self, folder: Path) -> None:
         has_data = _sync_folder_has_data(folder)
@@ -369,38 +387,30 @@ class SettingsDialog(QDialog):
         browser_name, profile_name = initial
         profile_path = self._find_profile_path(browser_name, profile_name)
         if profile_path is None:
-            self._rebuild_profiles(folder)
+            self._refresh_profiles()
             return
 
         browser_obj = next((b for b in ALL_BROWSERS if b.name == browser_name), None)
         if browser_obj is not None and browser_obj.is_running():
-            from PySide6.QtWidgets import QMessageBox
-
             QMessageBox.warning(self, "Browser running", _CLOSE_BROWSER_HINT)
             return
         dlg = InitialUploadDialog(
             self,
             profile_path=profile_path,
             folder=folder,
+            previous_folder=self._displayed_folder(),
             browser_name=browser_name,
             profile_name=profile_name,
             ext_id_aliases=browser_obj.ext_id_aliases if browser_obj else None,
         )
-        dlg.upload_done.connect(
-            lambda bn, pn, cnt, el: self._on_upload_done(folder, bn, pn, cnt, el)
-        )
+        dlg.upload_done.connect(self._on_upload_done)
         dlg.start()
 
     def _on_upload_done(
-        self, folder: Path, browser_name: str, profile_name: str, count: int, elapsed: float
+        self, browser_name: str, profile_name: str, count: int, elapsed: float
     ) -> None:
-        config_module.set_sync_folder(folder)
-        config_module.set_enabled_profiles({browser_name: [profile_name]})
-        config_module.set_enabled_browsers({browser_name: True})
         _LOG.info("Initial upload done: %d items in %.1fs", count, elapsed)
-        if self._clean_btn:
-            self._clean_btn.setVisible(_sync_folder_has_data(folder))
-        self._rebuild_profiles(folder)
+        self._refresh_profiles()
         self.settings_saved.emit()
 
     def _add_profile_row(
@@ -538,27 +548,19 @@ class SettingsDialog(QDialog):
             count = extension_backup_count(folder)
         self._extensions_btn.setText(f"Extensions ({count})" if count else "Extensions")
 
-    def _save_profiles_config(self) -> None:
-        enabled_profiles: dict[str, list[str]] = {
-            bn: [pn for pn, on in pm.items() if on] for bn, pm in self._profile_states.items()
-        }
-        enabled_browsers: dict[str, bool] = {
-            bn: any(pm.values()) for bn, pm in self._profile_states.items()
-        }
-        config_module.update(enabled_profiles=enabled_profiles, enabled_browsers=enabled_browsers)
-        _LOG.info("Profile configuration updated")
-
     def _refresh_profiles(self) -> None:
-        folder_text = self._folder_edit.text().strip() if self._folder_edit else ""
-        if folder_text and (folder := Path(folder_text)).is_dir():
-            self._refresh_extension_count(folder)
+        folder = config_module.get_sync_folder()
+        self._show_folder(folder)
+        if folder and folder.is_dir():
+            has_data = _sync_folder_has_data(folder)
+            self._clean_btn.setVisible(has_data)
+            self._refresh_extension_count(folder if has_data else None)
             self._rebuild_profiles(folder)
+        else:
+            self._clean_btn.hide()
+            self._hide_profiles()
 
     def _do_remove_profile(self, browser_name: str, profile_name: str, profile_path: Path) -> None:
-        import shutil
-
-        from PySide6.QtWidgets import QMessageBox
-
         is_running = (
             self._browser_monitor.is_running(browser_name) if self._browser_monitor else False
         )
@@ -566,6 +568,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Browser Running", _CLOSE_BROWSER_HINT)
             return
 
+        folder = self._displayed_folder()
         reply = QMessageBox.question(
             self,
             "Remove Profile",
@@ -577,15 +580,16 @@ class SettingsDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        if profile_path.is_dir():
-            shutil.rmtree(profile_path)
-            _LOG.info("Deleted profile directory: %s", profile_path)
-
-        config_module.remove_profile(browser_name, profile_name, profile_path)
-
-        folder_text = self._folder_edit.text().strip() if self._folder_edit else ""
-        if folder_text:
-            self._folder_edit.textChanged.emit(folder_text)
+        browser = next(b for b in self._browsers if b.name == browser_name)
+        try:
+            with config_module.folder_operation(folder):
+                remove_local_profile(browser, profile_name, profile_path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Cannot remove profile", str(exc))
+            return
+        _LOG.info("Deleted profile directory: %s", profile_path)
+        self._refresh_profiles()
+        self.settings_saved.emit()
 
     def update_profile_progress(
         self, browser: str, profile: str, direction: str, count: int, elapsed: float
@@ -614,17 +618,14 @@ class SettingsDialog(QDialog):
     def _browse_folder(self) -> None:
         current = self._folder_edit.text() if self._folder_edit else ""
         chosen = QFileDialog.getExistingDirectory(self, "Select sync folder", current)
-        if chosen and self._folder_edit:
+        if chosen and chosen == current:
+            self._on_folder_changed(chosen)
+        elif chosen and self._folder_edit:
             self._folder_edit.setText(chosen)
 
     def _clean_sync_folder(self, *, skip_confirmation: bool = False) -> None:
-        from PySide6.QtWidgets import QMessageBox
-
-        folder_text = self._folder_edit.text().strip() if self._folder_edit else ""
-        if not folder_text:
-            return
-        folder = Path(folder_text)
-        if not folder.is_dir():
+        folder = self._displayed_folder()
+        if folder is None or not folder.is_dir():
             return
 
         if not skip_confirmation:
@@ -640,40 +641,30 @@ class SettingsDialog(QDialog):
                 return
 
         target = folder / SYNC_DIR_NAME
-        errors: list[tuple[str, BaseException]] = []
-
-        def _onexc(_func, path, exc):
-            errors.append((str(path), exc))
-
-        if target.is_dir():
-            import shutil
-
-            shutil.rmtree(target, onexc=_onexc)
-
-        if target.exists() or errors:
-            details = "\n".join(f"{p}: {e}" for p, e in errors[:5]) or str(target)
-            extra = f"\n(+{len(errors) - 5} more)" if len(errors) > 5 else ""
-            QMessageBox.warning(
-                self,
-                "Clean Sync Folder",
-                "Could not fully delete sync folder. "
-                "Files may be locked by a mount (OpenCloud/FUSE) or another process. "
-                f"Close it and retry.\n\n{details}{extra}",
-            )
-            _LOG.warning("Clean sync folder incomplete: %s (errors=%d)", target, len(errors))
+        try:
+            with config_module.folder_operation(folder):
+                if target.exists():
+                    shutil.rmtree(target)
+                config_module.update(
+                    enabled_profiles={},
+                    enabled_browsers={},
+                    profiles_needing_restore={},
+                    pending_extension_restores={},
+                    extension_observations={},
+                )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Cannot clean sync folder", str(exc))
             return
 
-        config_module.set_enabled_profiles({})
-        config_module.set_enabled_browsers({})
         _LOG.info("Sync folder cleaned: %s", folder)
-
-        if self._folder_edit:
-            self._folder_edit.textChanged.emit(folder_text)
+        self.settings_saved.emit()
+        self._refresh_for_folder(folder)
 
     def _get_sync_dir_or_warn(self) -> Path | None:
-        from PySide6.QtWidgets import QMessageBox
-
-        sync_folder = config_module.get_sync_folder()
+        sync_folder = self._displayed_folder()
+        if sync_folder != config_module.get_sync_folder():
+            QMessageBox.warning(self, "Sync folder changed", "Refresh Settings and try again.")
+            return None
         if not sync_folder or not sync_folder.exists():
             QMessageBox.warning(self, "No Sync Folder", "Please configure a sync folder first.")
             return None
@@ -688,8 +679,6 @@ class SettingsDialog(QDialog):
         return current_dir
 
     def _open_shortcuts_editor(self) -> None:
-        from PySide6.QtWidgets import QMessageBox
-
         current_dir = self._get_sync_dir_or_warn()
         if current_dir is None:
             return
@@ -707,8 +696,6 @@ class SettingsDialog(QDialog):
         editor.exec()
 
     def _open_extension_links(self) -> None:
-        from PySide6.QtWidgets import QMessageBox
-
         from src.settings.extensions_manager import ExtensionsManagerDialog
 
         if self._syncing:
@@ -727,11 +714,9 @@ class SettingsDialog(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._refresh_extension_count(current_dir.parent)
             if not dlg.restoring:
-                self.sync_requested.emit()
+                self.sync_requested.emit(current_dir.parent)
 
     def _open_flags_manager(self) -> None:
-        from PySide6.QtWidgets import QMessageBox
-
         from src.settings.flags_manager import FlagsManagerDialog
 
         current_dir = self._get_sync_dir_or_warn()
@@ -757,9 +742,7 @@ class SettingsDialog(QDialog):
     def _load_current_settings(self) -> None:
         sync_folder = config_module.get_sync_folder()
         if sync_folder and self._folder_edit:
-            self._folder_edit.blockSignals(True)
-            self._folder_edit.setText(str(sync_folder))
-            self._folder_edit.blockSignals(False)
+            self._show_folder(sync_folder)
             if sync_folder.is_dir():
                 self._refresh_for_folder(sync_folder)
             else:

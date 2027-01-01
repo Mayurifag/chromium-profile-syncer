@@ -158,6 +158,11 @@ def installed_extension_ids(profile_dir: Path) -> set[str]:
     return _extension_dir_ids(profile_dir / "Extensions")
 
 
+def canonical_installed_ids(profile_dir: Path, aliases: dict[str, str] | None) -> set[str]:
+    aliases = aliases or {}
+    return {aliases.get(ext_id, ext_id) for ext_id in installed_extension_ids(profile_dir)}
+
+
 def update_webstore_manifest(
     profile_dir: Path,
     sync_dir: Path,
@@ -168,8 +173,7 @@ def update_webstore_manifest(
     from src import config
 
     aliases = aliases or {}
-    installed = installed_extension_ids(profile_dir)
-    canonical = {aliases.get(ext_id, ext_id) for ext_id in installed}
+    canonical = canonical_installed_ids(profile_dir, aliases)
     observed = config.get_extension_observation(profile_dir)
     library = read_library(sync_dir)
     if observed is not None:
@@ -193,9 +197,9 @@ def update_webstore_manifest(
 def record_observation(profile_dir: Path, aliases: dict[str, str] | None = None) -> None:
     from src import config
 
-    aliases = aliases or {}
-    ids = {aliases.get(ext_id, ext_id) for ext_id in installed_extension_ids(profile_dir)}
-    config.set_extension_observation(profile_dir, sorted(ids))
+    config.set_extension_observation(
+        profile_dir, sorted(canonical_installed_ids(profile_dir, aliases))
+    )
 
 
 def _extension_dir_ids(base: Path) -> set[str]:

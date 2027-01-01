@@ -209,7 +209,9 @@ class TrayApp(QSystemTrayIcon):
             parent=None,
         )
         dialog.settings_saved.connect(self._on_settings_saved)
-        dialog.sync_requested.connect(lambda: self._trigger_sync(automatic=False))
+        dialog.sync_requested.connect(
+            lambda folder: self._trigger_sync(automatic=False, expected_folder=folder)
+        )
         dialog.apply_backup_requested.connect(self._trigger_apply_backup)
         self.sync_completed.connect(dialog.on_sync_completed)
         dialog.finished.connect(lambda: self._on_settings_closed())
@@ -251,6 +253,7 @@ class TrayApp(QSystemTrayIcon):
         force_direction: str | None = None,
         *,
         automatic: bool = True,
+        expected_folder: Path | None = None,
     ) -> None:
         if self._quitting:
             return
@@ -259,6 +262,11 @@ class TrayApp(QSystemTrayIcon):
             return
 
         sync_folder = self._config.get_sync_folder()
+        if expected_folder is not None and sync_folder != expected_folder:
+            notify(
+                "Chromium Profile Syncer", "The sync folder changed. Refresh Settings and retry."
+            )
+            return
         if sync_folder is None:
             logger.warning("No sync folder configured — cannot sync")
             notify(
@@ -274,6 +282,10 @@ class TrayApp(QSystemTrayIcon):
                 f"Cannot access sync folder: {sync_folder}\nCheck folder permissions.",
             )
             return
+
+        if self._engine.sync_folder != sync_folder:
+            self._engine = SyncEngine(sync_folder)
+            self._watcher.update_sync_folder(sync_folder)
 
         logger.info(
             "Starting sync worker (only_browser=%s, only_profile=%s, force_direction=%s)",
@@ -292,9 +304,14 @@ class TrayApp(QSystemTrayIcon):
         self._worker.profile_progress.connect(self._on_profile_progress)
         self._worker.start()
 
-    def _trigger_apply_backup(self, browser: str, profile: str) -> None:
+    def _trigger_apply_backup(self, browser: str, profile: str, folder: Path) -> None:
         logger.info("Apply backup requested for %s/%s", browser, profile)
-        self._trigger_sync(only_browser=browser, only_profile=profile, force_direction="pull")
+        self._trigger_sync(
+            only_browser=browser,
+            only_profile=profile,
+            force_direction="pull",
+            expected_folder=folder,
+        )
 
     def _on_sync_started(self) -> None:
         self.setIcon(self._make_icon("syncing"))
@@ -327,20 +344,18 @@ class TrayApp(QSystemTrayIcon):
         self._last_error = ""
         self._last_sync = last_sync
 
-        if self._config.get_sync_folder() is not None:
-            self._watcher.record_baseline()
-            self._config.set_last_sync(last_sync)
+        try:
+            with self._config.folder_operation(self._engine.sync_folder):
+                self._watcher.record_baseline()
+                self._config.set_last_sync(last_sync)
+        except (OSError, ValueError) as exc:
+            self._on_sync_error(f"Sync finished but could not save its status: {exc}")
+            return
 
         if is_first_sync:
             logger.info("Initial sync finished at %s", last_sync)
         else:
             logger.info("Sync finished at %s", last_sync)
-
-        if self._settings_dialog is not None:
-            enabled_profiles = _config.get_enabled_profiles()
-            for browser, profiles in enabled_profiles.items():
-                for profile in profiles:
-                    self._settings_dialog.hide_profile_progress(browser, profile)
 
         QTimer.singleShot(5000, self._watcher.resume)
 

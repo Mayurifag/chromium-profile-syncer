@@ -17,7 +17,7 @@ def snapshot_typed_urls(profile_path: Path) -> list[dict] | None:
         return None
 
     try:
-        conn = sqlite3.connect(f"file:{history_db}?mode=ro&immutable=1", uri=True)
+        conn = sqlite3.connect(f"{history_db.absolute().as_uri()}?mode=ro", uri=True)
         try:
             rows = conn.execute(
                 "SELECT url, title, typed_count, last_visit_time FROM urls "

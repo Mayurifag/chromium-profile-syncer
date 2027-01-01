@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 
 from src.operations import operation_lock
@@ -62,8 +63,32 @@ def get_sync_folder() -> Path | None:
     return Path(value) if value else None
 
 
+@contextmanager
+def folder_operation(expected: Path | None):
+    with operation_lock():
+        if get_sync_folder() != expected:
+            raise OSError("The sync folder changed. Refresh Settings and try again.")
+        yield
+
+
 def set_sync_folder(path: Path | None) -> None:
-    update(sync_folder=str(path) if path else None)
+    def change(data):
+        previous = data.get("sync_folder")
+        if (Path(previous) if previous else None) == path:
+            return
+        enabled = data.get("enabled_profiles", {})
+        for browser, pending in data.pop("profiles_needing_restore", {}).items():
+            remaining = [name for name in enabled.get(browser, []) if name not in pending]
+            if remaining:
+                enabled[browser] = remaining
+            else:
+                enabled.pop(browser, None)
+        data.pop("pending_extension_restores", None)
+        data.pop("extension_observations", None)
+        data.pop("last_restored_browser", None)
+        data["sync_folder"] = str(path) if path else None
+
+    mutate(change)
 
 
 def get_enabled_browsers() -> dict[str, bool]:
@@ -125,8 +150,14 @@ def _profile_flag(key: str, browser: str, profile: str, enabled: bool) -> None:
     mutate(change)
 
 
-def mark_profile_for_restore(browser: str, profile: str) -> None:
-    _profile_flag("profiles_needing_restore", browser, profile, True)
+def queue_initial_restore(browser: str, profile: str) -> None:
+    def change(data):
+        for key in ("enabled_profiles", "profiles_needing_restore"):
+            bucket = data.setdefault(key, {})
+            bucket[browser] = sorted(set(bucket.get(browser, [])) | {profile})
+        data.setdefault("enabled_browsers", {})[browser] = True
+
+    mutate(change)
 
 
 def clear_restore_flag(browser: str, profile: str) -> None:

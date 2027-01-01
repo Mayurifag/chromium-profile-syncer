@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from src import config
 from src.sync import write_text_if_changed
+from src.sync.shortcuts import read_shortcuts
 from src.sync.sync_dir import edit_snapshot
 
 _LOG = logging.getLogger(__name__)
@@ -79,13 +81,14 @@ class ShortcutsEditorDialog(QDialog):
             return
 
         try:
-            self.shortcuts = json.loads(self.shortcuts_json_path.read_text(encoding="utf-8"))
+            self.shortcuts = read_shortcuts(self.shortcuts_json_path)
             self._populate_table()
             _LOG.info(
                 "Loaded %d search shortcuts from %s", len(self.shortcuts), self.shortcuts_json_path
             )
 
-        except (json.JSONDecodeError, OSError) as exc:
+        except (ValueError, OSError) as exc:
+            self.save_btn.setEnabled(False)
             _LOG.exception("Failed to load search shortcuts: %s", exc)
             QMessageBox.critical(self, "Error", f"Failed to load search shortcuts:\n{exc}")
 
@@ -102,7 +105,9 @@ class ShortcutsEditorDialog(QDialog):
     def _populate_table(self) -> None:
         self.table.setRowCount(len(self.shortcuts))
         for i, shortcut in enumerate(self.shortcuts):
-            self.table.setItem(i, 0, QTableWidgetItem(shortcut["keyword"]))
+            keyword = QTableWidgetItem(shortcut["keyword"])
+            keyword.setData(Qt.ItemDataRole.UserRole, i)
+            self.table.setItem(i, 0, keyword)
             self.table.setItem(i, 1, QTableWidgetItem(shortcut["short_name"]))
             self.table.setItem(i, 2, QTableWidgetItem(shortcut["url"]))
             self.table.setItem(i, 3, self._make_default_item(shortcut.get("is_default", False)))
@@ -158,7 +163,8 @@ class ShortcutsEditorDialog(QDialog):
             if not keyword or not url:
                 continue
 
-            old_shortcut = self.shortcuts[i] if i < len(self.shortcuts) else {}
+            original_row = keyword_item.data(Qt.ItemDataRole.UserRole)
+            old_shortcut = self.shortcuts[original_row] if original_row is not None else {}
             default_item = self.table.item(i, 3)
             is_default = (
                 default_item is not None and default_item.checkState() == Qt.CheckState.Checked
@@ -183,10 +189,12 @@ class ShortcutsEditorDialog(QDialog):
             )
 
         try:
-            with edit_snapshot(self.shortcuts_json_path.parent) as work:
-                write_text_if_changed(
-                    work / self.shortcuts_json_path.name, json.dumps(shortcuts, indent=2)
-                )
+            current = self.shortcuts_json_path.parent
+            with config.folder_operation(current.parent), edit_snapshot(current) as work:
+                path = work / self.shortcuts_json_path.name
+                if read_shortcuts(path) != self.shortcuts:
+                    raise ValueError("The shortcuts changed. Reopen the editor before saving.")
+                write_text_if_changed(path, json.dumps(shortcuts, indent=2))
 
             _LOG.info("Saved %d search shortcuts to %s", len(shortcuts), self.shortcuts_json_path)
             QMessageBox.information(

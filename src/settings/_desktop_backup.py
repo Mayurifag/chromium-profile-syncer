@@ -8,9 +8,37 @@ from PySide6.QtCore import QStandardPaths
 
 from src.operations import locked
 from src.sync import replace_directory
-from src.sync.sync_dir import mark_changed, seed_work_dir, validate_snapshot
+from src.sync.sync_dir import (
+    SnapshotConflictError,
+    fingerprint,
+    mark_changed,
+    seed_work_dir,
+    validate_snapshot,
+)
 
 _BACKUP_FILENAME = "chromium-profile-syncer-backup.tar.gz"
+_SNAPSHOT_ENTRIES = {
+    "Bookmarks",
+    "Custom Dictionary.txt",
+    "Shortcuts",
+    "Extensions",
+    "IndexedDB",
+    "Local Extension Settings",
+    "Local Storage",
+    "Managed Extension Settings",
+    "Sync Extension Settings",
+    "browser_flags.json",
+    "extension_library.json",
+    "preferences.json",
+    "search_shortcuts.json",
+    "typed_urls.json",
+    "webstore_extensions.json",
+}
+
+
+def _require_snapshot(files: dict[str, str]) -> None:
+    if not any(path.partition("/")[0] in _SNAPSHOT_ENTRIES for path in files):
+        raise ValueError("The backup contains no snapshot data")
 
 
 def desktop_dir() -> Path:
@@ -28,12 +56,11 @@ def desktop_backup_path() -> Path:
 def create(current_dir: Path) -> Path:
     if not current_dir.is_dir():
         raise FileNotFoundError(current_dir)
-    validate_snapshot(current_dir)
     target = desktop_backup_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".cps-backup-", dir=target.parent) as temp:
         snapshot = Path(temp) / current_dir.name
-        seed_work_dir(current_dir, snapshot)
+        _require_snapshot(seed_work_dir(current_dir, snapshot))
         mark_changed(snapshot)
         staging = Path(temp) / target.name
         with tarfile.open(staging, "w:gz") as archive:
@@ -45,6 +72,7 @@ def create(current_dir: Path) -> Path:
 @locked
 def restore(target_current_dir: Path) -> None:
     source = desktop_backup_path()
+    baseline = fingerprint(target_current_dir)
     target_current_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".cps-restore-", dir=target_current_dir.parent) as temp:
         staging = Path(temp) / "extracted"
@@ -71,10 +99,10 @@ def restore(target_current_dir: Path) -> None:
             and (entries[0].name == target_current_dir.name and entries[0].is_dir())
             else staging
         )
-        if not any(snapshot.iterdir()):
-            raise ValueError("The backup contains no snapshot data")
-        validate_snapshot(snapshot)
+        _require_snapshot(validate_snapshot(snapshot))
         mark_changed(snapshot)
+        if fingerprint(target_current_dir) != baseline:
+            raise SnapshotConflictError("The shared backup changed during restore. Try again.")
         replace_directory(snapshot, target_current_dir)
 
 

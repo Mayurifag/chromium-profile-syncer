@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 
 from src import config
 from src.browsers import ALL_BROWSERS, get_browser
-from src.operations import operation_lock
+from src.operations import operation_lock, remove_local_profile
 from src.sync_engine import SyncEngine
 
 COMMANDS = {"browsers", "sync", "restore", "config", "remove-profile"}
@@ -78,15 +77,7 @@ def run(argv: list[str]) -> int:
                 browser = get_browser(args.browser)
                 if browser is None:
                     raise ValueError(f"Unknown browser: {args.browser}")
-                if browser.is_running():
-                    raise OSError(f"Close {browser.name} before removing a profile")
-                profile = next(
-                    (p for p in browser.discover_profiles() if p.name == args.profile), None
-                )
-                if profile is None:
-                    raise ValueError(f"Profile not found: {args.profile}")
-                shutil.rmtree(profile)
-                config.remove_profile(browser.name, profile.name, profile)
+                profile = remove_local_profile(browser, args.profile)
                 result = {"removed": str(profile), "shared_backup_preserved": True}
             elif args.setting == "show":
                 result = config.load()

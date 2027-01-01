@@ -31,10 +31,8 @@ class RowContext:
     sync_toggle_buttons: dict[tuple[str, str], QPushButton]
     remove_profile_buttons: dict[tuple[str, str], QPushButton]
     is_syncing: Callable[[], bool]
-    set_syncing: Callable[[bool], None]
-    save_profiles_config: Callable[[], None]
-    refresh_apply_backup_enabled: Callable[[], None]
-    emit_apply_backup: Callable[[str, str], None]
+    displayed_folder: Callable[[], Path | None]
+    emit_apply_backup: Callable[[str, str, Path], None]
     remove_profile: Callable[[str, str, Path], None]
 
 
@@ -139,13 +137,18 @@ def _add_sync_toggle_button(
     btn.setVisible(is_enabled)
     ctx.sync_toggle_buttons[(browser_name, profile_name)] = btn
     top_layout.addWidget(btn)
-    btn.clicked.connect(lambda: _toggle_sync(browser_name, profile_name, btn))
+    btn.clicked.connect(lambda: _toggle_sync(ctx, browser_name, profile_name, btn))
     return btn
 
 
-def _toggle_sync(browser_name: str, profile_name: str, btn: QPushButton) -> None:
-    enabled = config_module.is_profile_sync_enabled(browser_name, profile_name)
-    config_module.set_profile_sync_enabled(browser_name, profile_name, not enabled)
+def _toggle_sync(ctx: RowContext, browser_name: str, profile_name: str, btn: QPushButton) -> None:
+    try:
+        with config_module.folder_operation(ctx.displayed_folder()):
+            enabled = config_module.is_profile_sync_enabled(browser_name, profile_name)
+            config_module.set_profile_sync_enabled(browser_name, profile_name, not enabled)
+    except (OSError, ValueError) as exc:
+        QMessageBox.warning(ctx.parent, "Cannot change auto-sync", str(exc))
+        return
     btn.setText("Auto-sync: ON" if not enabled else "Auto-sync: OFF")
 
 
@@ -184,27 +187,33 @@ def _on_apply_clicked(
         _LOG.error("Apply Backup: profile state missing for %s/%s", browser_name, profile_name)
         return
 
+    if currently:
+        reply = QMessageBox.question(
+            ctx.parent,
+            "Apply Backup",
+            f"Overwrite local {browser_name} profile with backup?\n\n"
+            "This will replace local data with the synced backup.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+    try:
+        with config_module.folder_operation(folder):
+            if (
+                folder is None
+                or folder != ctx.displayed_folder()
+                or not _sync_folder_has_profile(folder)
+            ):
+                raise OSError("Backup unavailable. Refresh Settings and try again.")
+            if not currently:
+                config_module.queue_initial_restore(browser_name, profile_name)
+    except (OSError, ValueError) as exc:
+        QMessageBox.warning(ctx.parent, "Cannot apply backup", str(exc))
+        return
+
     if not currently:
         ctx.profile_states[browser_name][profile_name] = True
         sync_toggle_btn.setVisible(True)
-        if folder is not None and _sync_folder_has_profile(folder):
-            config_module.mark_profile_for_restore(browser_name, profile_name)
-            _LOG.info("Profile %s/%s marked for initial restore", browser_name, profile_name)
-        ctx.save_profiles_config()
-        ctx.set_syncing(True)
-        ctx.refresh_apply_backup_enabled()
-        ctx.emit_apply_backup(browser_name, profile_name)
-        return
-
-    reply = QMessageBox.question(
-        ctx.parent,
-        "Apply Backup",
-        f"Overwrite local {browser_name} profile with backup?\n\n"
-        "This will replace local data with the synced backup.",
-        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        QMessageBox.StandardButton.No,
-    )
-    if reply == QMessageBox.StandardButton.Yes:
-        ctx.set_syncing(True)
-        ctx.refresh_apply_backup_enabled()
-        ctx.emit_apply_backup(browser_name, profile_name)
+    ctx.emit_apply_backup(browser_name, profile_name, folder)

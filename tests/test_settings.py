@@ -192,6 +192,7 @@ def test_extensions_manager_archive_preserves_settings(qapp, tmp_path):
     from src.settings.extensions_manager import ExtensionsManagerDialog
     from src.sync.extensions import read_library
 
+    config_module.set_sync_folder(tmp_path)
     current = tmp_path / SYNC_DIR_NAME
     current.mkdir()
     (current / "webstore_extensions.json").write_text('{"extension": "Example"}')
@@ -227,6 +228,7 @@ def test_extensions_manager_restore_opens_store_after_save(qapp, tmp_path, monke
     from src.settings import extensions_manager
     from src.sync.extensions import read_library, set_archived
 
+    config_module.set_sync_folder(tmp_path)
     current = tmp_path / SYNC_DIR_NAME
     set_archived(current, {"a" * 32}, True)
     opened = []

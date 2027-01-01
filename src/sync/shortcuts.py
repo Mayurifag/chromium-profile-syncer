@@ -27,9 +27,7 @@ def load_oscrypt_key(user_data_dir: Path) -> AESGCM | None:
         import ctypes
         import ctypes.wintypes
 
-        local_state = json.loads(
-            (user_data_dir / "Local State").read_text(encoding="utf-8")
-        )
+        local_state = json.loads((user_data_dir / "Local State").read_text(encoding="utf-8"))
         enc_key = base64.b64decode(local_state["os_crypt"]["encrypted_key"])[5:]
 
         class _BLOB(ctypes.Structure):
@@ -95,6 +93,16 @@ def _row_to_shortcut(row: tuple, is_default: bool, sync_guid: str) -> dict:
     }
 
 
+def read_shortcuts(path: Path) -> list[dict]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not all(
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(key), str) for key in ("keyword", "short_name", "url"))
+        for entry in data
+    ):
+        raise ValueError(f"Invalid search shortcuts in {path}")
+    return data
+
 
 def snapshot_shortcuts(profile_path: Path) -> list[dict] | None:
     web_data_src = profile_path / "Web Data"
@@ -113,7 +121,7 @@ def snapshot_shortcuts(profile_path: Path) -> list[dict] | None:
             )
             default_engine_url = dspd.get("url", "")
 
-        conn = sqlite3.connect(f"file:{web_data_src}?mode=ro&immutable=1", uri=True)
+        conn = sqlite3.connect(f"{web_data_src.absolute().as_uri()}?mode=ro", uri=True)
         try:
             rows = conn.execute(
                 """
@@ -136,9 +144,7 @@ def snapshot_shortcuts(profile_path: Path) -> list[dict] | None:
     shortcuts = []
     for row in rows:
         sync_guid = row[9] or ""
-        is_default, sync_guid = _detect_default(
-            sync_guid, row[2], default_guid, default_engine_url
-        )
+        is_default, sync_guid = _detect_default(sync_guid, row[2], default_guid, default_engine_url)
         shortcuts.append(_row_to_shortcut(row, is_default, sync_guid))
     return shortcuts
 
@@ -228,9 +234,7 @@ def _insert_shortcut_row(
     sync_guid: str,
     aesgcm: AESGCM | None,
 ) -> None:
-    url_hash_blob = (
-        make_url_hash(row_id, shortcut["url"], aesgcm) if aesgcm is not None else None
-    )
+    url_hash_blob = make_url_hash(row_id, shortcut["url"], aesgcm) if aesgcm is not None else None
     last_mod = shortcut.get("last_modified", 0)
     cursor.execute(
         _INSERT_KEYWORDS_SQL,
@@ -274,8 +278,7 @@ def _fix_default_metadata(cursor: sqlite3.Cursor, default_row_id: int) -> None:
     # it anchors the old default and overwrites Preferences guid on launch.
     try:
         updated = cursor.execute(
-            "UPDATE keywords_metadata SET value = ? "
-            "WHERE key = 'Default Search Provider ID'",
+            "UPDATE keywords_metadata SET value = ? WHERE key = 'Default Search Provider ID'",
             (str(default_row_id),),
         ).rowcount
         if updated == 0:
@@ -305,9 +308,9 @@ def _apply_choice_screen_completion(dsp: dict, profile_path: Path) -> None:
     if not dsp.get("choice_screen_random_shuffle_seed"):
         return
     _win_epoch = datetime.datetime(1601, 1, 1, tzinfo=datetime.UTC)
-    dsp["choice_screen_completion_timestamp"] = str(int(
-        (datetime.datetime.now(datetime.UTC) - _win_epoch).total_seconds()
-    ))
+    dsp["choice_screen_completion_timestamp"] = str(
+        int((datetime.datetime.now(datetime.UTC) - _win_epoch).total_seconds())
+    )
     version_file = profile_path.parent / "Last Version"
     if version_file.exists():
         dsp["choice_screen_completion_version"] = (
@@ -335,7 +338,7 @@ def _write_default_to_prefs(
         dspd = prefs.setdefault("default_search_provider_data", {})
         dspd["mirrored_template_url_data"] = mirror
 
-    prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+    write_text_if_changed(prefs_path, json.dumps(prefs))
 
 
 def restore_search_shortcuts(
@@ -354,6 +357,8 @@ def restore_search_shortcuts(
         _LOG.warning("Web Data database not found at %s — cannot restore", web_data_dst)
         return
 
+    shortcuts = read_shortcuts(shortcuts_json)
+
     # On Windows, Chromium verifies url_hash on startup and drops rows whose
     # hash doesn't match Pickle(id, url). Load the OSCrypt key once so we can
     # compute a valid blob for every inserted row.
@@ -367,8 +372,6 @@ def restore_search_shortcuts(
         return
 
     try:
-        shortcuts = json.loads(shortcuts_json.read_text(encoding="utf-8"))
-
         prefs_path = profile_path / "Preferences"
         prefs: dict | None = None
         if prefs_path.exists():
@@ -404,8 +407,12 @@ def restore_search_shortcuts(
 
         if restored_default_guid and prefs is not None:
             _write_default_to_prefs(
-                prefs_path, prefs, restored_default_guid,
-                default_shortcut, default_row_id, profile_path,
+                prefs_path,
+                prefs,
+                restored_default_guid,
+                default_shortcut,
+                default_row_id,
+                profile_path,
             )
 
         report("search shortcuts restored")

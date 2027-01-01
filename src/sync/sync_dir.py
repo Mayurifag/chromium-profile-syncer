@@ -19,13 +19,17 @@ class SnapshotConflictError(OSError):
     pass
 
 
+def skip_file(name: str) -> bool:
+    return name.startswith("._") or name in _SKIP_NAMES
+
+
 def _files(directory: Path):
     if not directory.exists():
         return
     for path in sorted(directory.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"Backup must not contain symbolic links: {path}")
-        if path.name.startswith("._") or path.name in _SKIP_NAMES:
+        if skip_file(path.name):
             continue
         if path.is_file() and path != directory / "metadata.json":
             yield path

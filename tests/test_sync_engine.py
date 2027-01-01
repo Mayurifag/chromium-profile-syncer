@@ -368,6 +368,37 @@ def test_sync_leveldb_dir_equal_mtime_no_copy(tmp_path: Path) -> None:
     assert (sync / "Sync Extension Settings" / "unit1" / "data.ldb").read_text() == "s"
 
 
+def test_diagnostic_log_cannot_overwrite_newer_storage(tmp_path: Path) -> None:
+    profile, sync = tmp_path / "profile", tmp_path / "sync"
+    local = _make_leveldb_unit(profile, "Local Storage", "leveldb", "old", 1000)
+    remote = _make_leveldb_unit(sync, "Local Storage", "leveldb", "recent", 2000)
+    _write_file(local / "LOG", "browser started", mtime=3000)
+    _make_engine(tmp_path).sync_browser_profile(profile, sync)
+    assert (remote / "data.ldb").read_text() == "recent"
+    assert (local / "data.ldb").read_text() == "recent"
+
+
+def test_extension_alias_translation_preserves_preference_age(tmp_path: Path) -> None:
+    from src import config
+
+    profile, current = tmp_path / "Default", tmp_path / "current"
+    alias, canonical = "a" * 32, "b" * 32
+    browser = _make_browser(profiles=[profile])
+    browser.ext_id_aliases = {alias: canonical}
+    config.set_enabled_profiles({browser.name: [profile.name]})
+    for path, ext_id, value, mtime in (
+        (current / "preferences.json", canonical, "old", 1000),
+        (profile / "Preferences", alias, "recent", 2000),
+    ):
+        prefs = {"homepage": value, "extensions": {"pinned_extensions": [ext_id]}}
+        _write_file(path, json.dumps(prefs), mtime=mtime)
+    _make_engine(tmp_path, [browser]).sync_all()
+    assert json.loads((profile / "Preferences").read_bytes())["homepage"] == "recent"
+    saved = json.loads((current / "preferences.json").read_bytes())
+    assert saved["homepage"] == "recent"
+    assert saved["extensions"]["pinned_extensions"] == [canonical]
+
+
 def test_sync_leveldb_dir_empty_dir(tmp_path: Path) -> None:
     profile = tmp_path / "profile"
     sync = tmp_path / "sync"
@@ -1138,6 +1169,32 @@ def _make_web_data(
             conn.execute("INSERT INTO keywords_metadata (key, value) VALUES (?, ?)", (k, v))
     conn.commit()
     conn.close()
+
+
+def test_invalid_shortcut_snapshot_does_not_clear_keywords(tmp_path: Path) -> None:
+    profile, sync = tmp_path / "Default", tmp_path / "sync"
+    original = {"keyword": "keep", "short_name": "Keep", "url": "https://example.invalid"}
+    _make_web_data(profile / "Web Data", [original])
+    _write_file(sync / "search_shortcuts.json", "{}")
+    with (
+        patch("src.sync.shortcuts.platform.system", return_value="Linux"),
+        pytest.raises(ValueError),
+    ):
+        _make_engine(tmp_path).restore_profile_from_backup(profile, sync)
+    conn = sqlite3.connect(profile / "Web Data")
+    try:
+        assert conn.execute("SELECT keyword FROM keywords").fetchall() == [("keep",)]
+    finally:
+        conn.close()
+
+
+def test_shortcuts_in_profile_with_hash_in_path(tmp_path: Path) -> None:
+    profile = tmp_path / "name#1" / "Default"
+    row = {"keyword": "keep", "short_name": "Keep", "url": "https://example.invalid"}
+    _make_web_data(profile / "Web Data", [row])
+    extract_search_shortcuts(profile, tmp_path)
+    assert json.loads((tmp_path / "search_shortcuts.json").read_text())[0]["keyword"] == "keep"
+    assert not (tmp_path / "name").exists()
 
 
 def test_extract_search_shortcuts_stores_sync_guid(tmp_path: Path) -> None:

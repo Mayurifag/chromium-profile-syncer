@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -8,8 +7,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QProgressBar, QVBoxLayout
 
-from src.operations import operation_lock
-from src.sync.extensions import record_observation
+from src import config
+from src.browsers import get_browser
+from src.sync.extensions import canonical_installed_ids
 from src.sync.sync_dir import SYNC_DIR_NAME, merge_to_sync_dir
 from src.sync_engine import SyncEngine
 
@@ -18,19 +18,29 @@ class _InitialUploadWorker(QThread):
     step = Signal(str)
 
     def __init__(
-        self, src: Path, folder: Path, ext_id_aliases: dict[str, str] | None = None
+        self,
+        src: Path,
+        folder: Path,
+        browser_name: str,
+        ext_id_aliases: dict[str, str] | None,
+        previous_folder: Path | None,
     ) -> None:
         super().__init__()
         self._src = src
         self._folder = folder
+        self._previous_folder = previous_folder
+        self._browser_name = browser_name
         self._ext_id_aliases = ext_id_aliases
         self.failure: str | None = None
 
     def run(self) -> None:
-        engine = SyncEngine(self._folder)
-        work_dir = Path(tempfile.mkdtemp(prefix="cps-upload-"))
         try:
-            with operation_lock():
+            with (
+                config.folder_operation(self._previous_folder),
+                tempfile.TemporaryDirectory(prefix="cps-upload-") as temp,
+            ):
+                work_dir = Path(temp)
+                engine = SyncEngine(self._folder)
                 engine.sync_browser_profile(
                     self._src,
                     work_dir,
@@ -40,14 +50,24 @@ class _InitialUploadWorker(QThread):
                 )
                 if self._ext_id_aliases:
                     engine._translate_ext_aliases(work_dir, self._ext_id_aliases, to_alias=False)
+                browser = get_browser(self._browser_name)
+                if browser is None or browser.is_running():
+                    raise OSError(f"Close {self._browser_name} and retry the upload.")
                 self.step.emit("Syncing to folder...")
                 current_dir = self._folder / SYNC_DIR_NAME
+                installed = canonical_installed_ids(self._src, self._ext_id_aliases)
                 merge_to_sync_dir(work_dir, current_dir, expected_state={})
-                record_observation(self._src, self._ext_id_aliases)
+                config.update(
+                    sync_folder=str(self._folder),
+                    enabled_profiles={self._browser_name: [self._src.name]},
+                    enabled_browsers={self._browser_name: True},
+                    profiles_needing_restore={},
+                    pending_extension_restores={},
+                    extension_observations={str(self._src.resolve()): sorted(installed)},
+                    last_restored_browser="",
+                )
         except Exception as exc:
             self.failure = str(exc)
-        finally:
-            shutil.rmtree(work_dir)
 
 
 class InitialUploadDialog(QDialog):
@@ -59,6 +79,7 @@ class InitialUploadDialog(QDialog):
         *,
         profile_path: Path,
         folder: Path,
+        previous_folder: Path | None,
         browser_name: str,
         profile_name: str,
         ext_id_aliases: dict[str, str] | None = None,
@@ -86,7 +107,9 @@ class InitialUploadDialog(QDialog):
         self._count = 0
         self._start = 0.0
 
-        self._worker = _InitialUploadWorker(profile_path, folder, ext_id_aliases)
+        self._worker = _InitialUploadWorker(
+            profile_path, folder, browser_name, ext_id_aliases, previous_folder
+        )
         self._worker.setParent(self)
         self._worker.step.connect(self._on_step)
         self._worker.finished.connect(self._on_done)

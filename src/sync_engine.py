@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -127,8 +128,6 @@ class SyncEngine:
 
         local = snapshot()
         if local is None:
-            if remote_json.exists():
-                restore()
             return
         if not remote_json.exists():
             extract()
@@ -291,10 +290,13 @@ class SyncEngine:
             ("Bookmarks", "bookmarks"),
             ("Custom Dictionary.txt", "custom_dictionary"),
             ("Shortcuts", "omnibox_shortcuts"),
-            ("Local Storage", "local_storage"),
         ):
             if dt.get(data_type, True) and (sync_profile_path / filename).exists():
                 selected.append(Path(filename))
+
+        storage = sync_profile_path / "Local Storage"
+        if dt.get("local_storage", True) and storage.is_dir():
+            selected.extend(entry.relative_to(sync_profile_path) for entry in storage.iterdir())
 
         if dt.get("extensions", True):
             aliases = browser.ext_id_aliases if browser is not None else None
@@ -329,6 +331,8 @@ class SyncEngine:
                     shutil.copytree(source, destination, ignore=shutil.ignore_patterns("._*"))
                 else:
                     shutil.copy2(source, destination)
+            if browser is not None and browser.is_running():
+                raise OSError(f"{browser.name} started during restore. Close it and retry.")
             for relative in selected:
                 source, target = staging / relative, profile_path / relative
                 if not source.exists():
@@ -338,6 +342,7 @@ class SyncEngine:
                         continue
                     _leveldb.copy_atomic(source, target, self._report)
                 else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     source.replace(target)
                 self._synced_count += 1
 
@@ -391,38 +396,38 @@ class SyncEngine:
 
         prefs_json = work_dir / "preferences.json"
         if prefs_json.exists():
-            try:
-                prefs = json.loads(prefs_json.read_text(encoding="utf-8"))
-                pinned = prefs.get("extensions", {}).get("pinned_extensions")
-                if isinstance(pinned, list):
-                    id_map = (
-                        {canonical: alias for alias, canonical in aliases.items()}
-                        if to_alias
-                        else aliases
-                    )
-                    new_pinned = [id_map.get(eid, eid) for eid in pinned]
-                    if new_pinned != pinned:
-                        prefs.setdefault("extensions", {})["pinned_extensions"] = new_pinned
-                        prefs_json.write_text(json.dumps(prefs), encoding="utf-8")
-            except (OSError, json.JSONDecodeError):
-                pass
+            prefs = json.loads(prefs_json.read_text(encoding="utf-8"))
+            pinned = prefs.get("extensions", {}).get("pinned_extensions")
+            if isinstance(pinned, list):
+                id_map = (
+                    {canonical: alias for alias, canonical in aliases.items()}
+                    if to_alias
+                    else aliases
+                )
+                new_pinned = [id_map.get(eid, eid) for eid in pinned]
+                if new_pinned != pinned:
+                    prefs["extensions"]["pinned_extensions"] = new_pinned
+                    original = prefs_json.stat()
+                    write_text_if_changed(prefs_json, json.dumps(prefs))
+                    os.utime(prefs_json, ns=(original.st_atime_ns, original.st_mtime_ns))
 
     def _prune_excluded_from_work(self, work_dir: Path, excluded_ext_ids: list[str]) -> None:
         if not excluded_ext_ids:
             return
-        les_dir = work_dir / "Local Extension Settings"
-        for ext_id in excluded_ext_ids:
-            stale = les_dir / ext_id
-            if stale.exists():
-                shutil.rmtree(stale)
-                _LOG.info("Pruned excluded ext settings: %s", ext_id)
-        indexed_db = work_dir / "IndexedDB"
-        if indexed_db.exists():
-            prefixes = tuple(f"chrome-extension_{e}_" for e in excluded_ext_ids)
-            for entry in indexed_db.iterdir():
-                if entry.is_dir() and entry.name.startswith(prefixes):
+        excluded = set(excluded_ext_ids) - _extensions.archived_ids(work_dir)
+        for parent in ("Local Extension Settings", "IndexedDB"):
+            base = work_dir / parent
+            if not base.is_dir():
+                continue
+            for entry in base.iterdir():
+                ext_id = (
+                    _extensions.indexeddb_extension_id(entry.name)
+                    if parent == "IndexedDB"
+                    else entry.name
+                )
+                if ext_id and ext_id in excluded and entry.is_dir():
                     shutil.rmtree(entry)
-                    _LOG.info("Pruned excluded ext IndexedDB: %s", entry.name)
+                    _LOG.info("Pruned excluded ext settings: %s", entry.name)
 
     def _sync_browser_flags(
         self, browser: BrowserBase, sync_root: Path, direction: str = "both"
@@ -516,13 +521,14 @@ class SyncEngine:
                     on_progress=self._progress_cb,
                 )
             else:
-                installed = {
-                    aliases.get(eid, eid)
-                    for eid in (_extensions.installed_extension_ids(profile_path))
-                }
+                installed = _extensions.canonical_installed_ids(profile_path, aliases)
                 archived = _extensions.archived_ids(work_dir)
                 observed = _config.get_extension_observation(profile_path)
-                newly_installed = installed - set(observed) if observed is not None else set()
+                newly_installed = (
+                    installed - set(observed)
+                    if observed is not None and direction != "push"
+                    else set()
+                )
                 ready = (set(pending) | newly_installed) & installed - archived
                 if ready:
                     self._repull_ext_data(profile_path, work_dir, aliases or None, ready)
@@ -631,8 +637,6 @@ class SyncEngine:
         current_dir = self.sync_folder / _sync_dir.SYNC_DIR_NAME
         if any(target.restore for target in targets) and not current_dir.is_dir():
             raise FileNotFoundError(f"Backup does not exist: {current_dir}")
-        work_dir = Path(tempfile.mkdtemp(prefix="cps-work-"))
-
         ungoogled_only_ext_ids = _config.get_ungoogled_only_extensions()
         windows_only_ext_ids = _config.get_windows_only_extensions()
         excluded_ext_ids = _config.get_excluded_ext_settings_ids()
@@ -640,13 +644,12 @@ class SyncEngine:
         success = False
         completed: list[tuple[ProfileSync, set[str]]] = []
         registration_browsers = {target.browser.name: target.browser for target in targets}
+        work_dir = Path(tempfile.mkdtemp(prefix="cps-work-"))
         try:
             baseline = {}
             if current_dir.exists():
                 self._report("Loading sync state...")
                 baseline = _sync_dir.seed_work_dir(current_dir, work_dir)
-            self._prune_excluded_from_work(work_dir, excluded_ext_ids)
-
             # Reconcile removals first so browser iteration order cannot copy an
             # archived extension's stale settings over its saved backup.
             for target in targets:
@@ -661,6 +664,8 @@ class SyncEngine:
                         target.browser.ext_id_aliases,
                         ignore_removals=set(target.pending),
                     )
+            if any(not t.extensions_only and t.direction != "pull" for t in targets):
+                self._prune_excluded_from_work(work_dir, excluded_ext_ids)
             for target in targets:
                 if target.browser.is_running():
                     raise OSError(f"{target.browser.name} started during sync. Close it and retry.")
@@ -707,9 +712,9 @@ class SyncEngine:
                         _extensions.record_observation(target.path, target.browser.ext_id_aliases)
                         if target.restore:
                             _config.set_last_restored_browser(target.browser.name)
-                            installed = _extensions.installed_extension_ids(target.path)
-                            aliases = target.browser.ext_id_aliases
-                            installed = {aliases.get(eid, eid) for eid in installed}
+                            installed = _extensions.canonical_installed_ids(
+                                target.path, target.browser.ext_id_aliases
+                            )
                             active = _extensions.extension_install_ids(work_dir)
                             _config.request_extension_restore(
                                 target.browser.name, target.path.name, active - installed

@@ -69,13 +69,14 @@ class SyncWorker(QThread):
         logger.info("SyncWorker: sync started")
         try:
             tracker = _ProfileProgressTracker(self)
-            result = self._engine.sync_all(
-                only_browser=self._only_browser,
-                only_profile=self._only_profile,
-                force_direction=self._force_direction,
-                on_progress=tracker,
-                automatic=self._automatic,
-            )
+            with _config.folder_operation(self._engine.sync_folder):
+                result = self._engine.sync_all(
+                    only_browser=self._only_browser,
+                    only_profile=self._only_profile,
+                    force_direction=self._force_direction,
+                    on_progress=tracker,
+                    automatic=self._automatic,
+                )
             ts = datetime.now(tz=UTC).isoformat()
             is_first_sync = result.get("is_first_sync", False)
             skipped_running = result.get("skipped_running", [])

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import shutil
 import threading
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QLockFile
+
+if TYPE_CHECKING:
+    from src.browsers.base import BrowserBase
 
 _THREAD_LOCK = threading.RLock()
 _STATE = threading.local()
@@ -48,3 +54,26 @@ def locked(function):
             return function(*args, **kwargs)
 
     return wrapped
+
+
+@locked
+def remove_local_profile(
+    browser: BrowserBase, name: str, expected_path: Path | None = None
+) -> Path:
+    from src import config
+    from src.sync.sync_dir import SYNC_DIR_NAME
+
+    profile = next((p for p in browser.discover_profiles() if p.name == name), None)
+    if profile is None or (expected_path is not None and profile != expected_path):
+        raise ValueError(f"Profile not found: {name}")
+    folder = config.get_sync_folder()
+    if folder is not None:
+        backup = (folder / SYNC_DIR_NAME).resolve()
+        local = profile.resolve()
+        if backup.is_relative_to(local) or local.is_relative_to(backup):
+            raise ValueError("The profile and shared backup overlap. Move the backup first.")
+    if browser.is_running():
+        raise OSError(f"Close {browser.name} before removing a profile")
+    shutil.rmtree(profile)
+    config.remove_profile(browser.name, name, profile)
+    return profile

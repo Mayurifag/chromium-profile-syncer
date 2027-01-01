@@ -8,16 +8,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from src.sync import _noop
+from src.sync.sync_dir import skip_file
 
 _LOG = logging.getLogger(__name__)
 
 
 def dir_mtime(directory: Path) -> float:
-    try:
-        mtimes = [f.stat().st_mtime for f in directory.rglob("*") if f.is_file()]
-    except OSError:
-        return 0.0
-    return max(mtimes) if mtimes else 0.0
+    return max(
+        (f.stat().st_mtime for f in directory.rglob("*") if not skip_file(f.name) and f.is_file()),
+        default=0.0,
+    )
 
 
 def is_empty_leveldb(d: Path) -> bool:

@@ -200,7 +200,7 @@ class ExtensionsManagerDialog(QDialog):
 
     def _save(self) -> None:
         try:
-            with operation_lock():
+            with config.folder_operation(self._work_dir.parent):
                 if self._changes:
                     extensions.update_archive_states(self._work_dir, self._changes)
                 restore = {eid for eid, archived in self._changes.items() if not archived}

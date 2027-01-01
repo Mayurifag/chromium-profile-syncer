@@ -62,12 +62,14 @@ def test_make_icon_idle(qapp):
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_sync_worker_keeps_native_thread_finished_signal(qapp, failed):
+def test_sync_worker_keeps_native_thread_finished_signal(qapp, failed, tmp_path):
     from PySide6.QtTest import QSignalSpy
 
+    from src import config
     from src.sync_worker import SyncWorker
 
-    engine = MagicMock()
+    config.set_sync_folder(tmp_path)
+    engine = MagicMock(sync_folder=tmp_path)
     engine.sync_all.return_value = {"is_first_sync": False, "skipped_running": []}
     if failed:
         engine.sync_all.side_effect = OSError("test failure")
@@ -218,6 +220,48 @@ def test_trigger_sync_warns_on_bad_permissions(qapp, tmp_path):
 
     assert tray._worker is None
     mock_notify.assert_called_once()
+
+
+def test_apply_backup_can_retry_after_folder_access_fails(qapp, tmp_path):
+    from src import config
+    from src.settings import SettingsDialog
+
+    (tmp_path / "current").mkdir()
+    config.set_sync_folder(tmp_path)
+    browser = MagicMock()
+    browser.name = "Test"
+    browser.is_running.return_value = False
+    browser.discover_profiles.return_value = [tmp_path / "Default"]
+    tray = _make_tray(qapp, tmp_path)
+    dialog = SettingsDialog(browsers_list=[browser])
+    dialog.apply_backup_requested.connect(tray._trigger_apply_backup)
+    dialog_button = dialog._apply_backup_buttons["Test", "Default"]
+    with (
+        patch.object(tray, "_check_sync_folder_permissions", return_value=False),
+        patch("src.tray.notify"),
+    ):
+        dialog_button.click()
+    assert dialog_button.isEnabled()
+    dialog.close()
+
+
+def test_sync_completion_releases_ui_when_config_is_busy(qapp, tmp_path):
+    from PySide6.QtCore import QLockFile
+
+    from src import config
+
+    config.set_sync_folder(tmp_path)
+    tray = _make_tray(qapp, tmp_path)
+    tray._on_sync_started()
+    lock = QLockFile(str(config.CONFIG_PATH.with_name("operations.lock")))
+    assert lock.tryLock(0)
+    try:
+        with patch("src.tray.QTimer.singleShot") as timer:
+            tray._on_sync_finished("2026-01-01T00:00:00+00:00", False, [], "")
+        assert tray._action_settings.isEnabled()
+        timer.assert_called_once_with(5000, tray._watcher.resume)
+    finally:
+        lock.unlock()
 
 
 # ---------------------------------------------------------------------------

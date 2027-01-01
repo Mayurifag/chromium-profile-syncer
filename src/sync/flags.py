@@ -14,11 +14,21 @@ FLAGS_FILE = "browser_flags.json"
 FLAGS_KEY = "enabled_labs_experiments"
 
 
-def _load_local_state(local_state_path: Path) -> dict | None:
+def _read_flags_file(path: Path) -> dict:
     try:
-        return json.loads(local_state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid flags data in {path}")
+    return data
+
+
+def _flags(entry: dict) -> list[str]:
+    flags = entry.get(FLAGS_KEY, []) if isinstance(entry, dict) else None
+    if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+        raise ValueError(f"Invalid {FLAGS_KEY}")
+    return flags
 
 
 def _save_local_state(local_state_path: Path, data: dict) -> None:
@@ -26,22 +36,14 @@ def _save_local_state(local_state_path: Path, data: dict) -> None:
 
 
 def get_local_flags(local_state_path: Path) -> list[str]:
-    state = _load_local_state(local_state_path)
-    if state is None:
-        return []
-    flags = state.get("browser", {}).get(FLAGS_KEY, [])
-    return list(flags) if isinstance(flags, list) else []
+    return _flags(_read_flags_file(local_state_path).get("browser", {}))
 
 
 def load_sync_flags(sync_root: Path) -> dict[str, dict]:
-    f = sync_root / FLAGS_FILE
-    if not f.exists():
-        return {}
-    try:
-        data = json.loads(f.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    data = _read_flags_file(sync_root / FLAGS_FILE)
+    for entry in data.values():
+        _flags(entry)
+    return data
 
 
 def save_sync_flags(sync_root: Path, data: dict[str, dict]) -> None:
@@ -61,10 +63,8 @@ def prune_sync_flags(sync_root: Path, keep_browsers: set[str]) -> list[str]:
 
 
 def clear_local_flags(local_state_path: Path) -> bool:
-    state = _load_local_state(local_state_path)
-    if state is None:
-        return False
-    existing = state.get("browser", {}).get(FLAGS_KEY, [])
+    state = _read_flags_file(local_state_path)
+    existing = _flags(state.get("browser", {}))
     if not existing:
         return False
     state.setdefault("browser", {})[FLAGS_KEY] = []
@@ -107,10 +107,8 @@ def remove_flags(
     for _name, local_state in browser_states:
         if not local_state.exists():
             continue
-        state = _load_local_state(local_state)
-        if state is None:
-            continue
-        existing = state.get("browser", {}).get(FLAGS_KEY, [])
+        state = _read_flags_file(local_state)
+        existing = _flags(state.get("browser", {}))
         filtered = [f for f in existing if f not in flags_to_remove]
         if filtered != existing:
             state.setdefault("browser", {})[FLAGS_KEY] = filtered
@@ -135,7 +133,8 @@ def sync_flags(
     sync_mtime = float(entry.get("mtime", 0))
     sync_flags_list = list(entry.get(FLAGS_KEY, []))
 
-    local_flags_list = get_local_flags(local_state_path)
+    state = _read_flags_file(local_state_path)
+    local_flags_list = _flags(state.get("browser", {}))
     ignore_set = set(ignore)
 
     if direction == "push" or (direction == "both" and local_mtime >= sync_mtime):
@@ -154,10 +153,6 @@ def sync_flags(
         return 0, 1
     new_local = [f for f in sync_flags_list if f not in ignore_set]
     if new_local == local_flags_list:
-        return 0, 1
-    state = _load_local_state(local_state_path)
-    if state is None:
-        _LOG.warning("%s: Local State unreadable — skipping flags pull", browser_name)
         return 0, 1
     state.setdefault("browser", {})[FLAGS_KEY] = new_local
     _save_local_state(local_state_path, state)

@@ -26,8 +26,14 @@ class _BackupWorker(QThread):
 
 
 class DesktopBackupButtons:
-    def __init__(self, parent: QWidget, on_restored: Callable[[Path], None]):
+    def __init__(
+        self,
+        parent: QWidget,
+        displayed_folder: Callable[[], Path | None],
+        on_restored: Callable[[], None],
+    ):
         self._parent = parent
+        self._displayed_folder = displayed_folder
         self._on_restored = on_restored
         self._worker: _BackupWorker | None = None
         self.backup_btn = QPushButton("Backup → Desktop")
@@ -43,7 +49,7 @@ class DesktopBackupButtons:
         return [self.backup_btn, self.restore_btn, self.delete_btn]
 
     def refresh(self) -> None:
-        folder = config.get_sync_folder()
+        folder = self._displayed_folder()
         self.backup_btn.setEnabled(folder is not None and (folder / SYNC_DIR_NAME).is_dir())
         exists = _desktop_backup.desktop_backup_path().is_file()
         self.restore_btn.setVisible(exists)
@@ -71,18 +77,22 @@ class DesktopBackupButtons:
         worker.finished.connect(finished)
         worker.start()
 
+    def _run_in_folder(self, folder: Path, action: Callable):
+        with config.folder_operation(folder):
+            return action(folder / SYNC_DIR_NAME)
+
     def _do_backup(self) -> None:
-        folder = config.get_sync_folder()
+        folder = self._displayed_folder()
         if folder is None or not (folder / SYNC_DIR_NAME).is_dir():
             return
         self._start(
-            lambda: _desktop_backup.create(folder / SYNC_DIR_NAME),
+            lambda: self._run_in_folder(folder, _desktop_backup.create),
             "Backup failed",
             lambda path: QMessageBox.information(self._parent, "Backup created", str(path)),
         )
 
     def _do_restore(self) -> None:
-        folder = config.get_sync_folder()
+        folder = self._displayed_folder()
         if folder is None:
             return
         answer = QMessageBox.question(
@@ -95,9 +105,9 @@ class DesktopBackupButtons:
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._start(
-            lambda: _desktop_backup.restore(folder / SYNC_DIR_NAME),
+            lambda: self._run_in_folder(folder, _desktop_backup.restore),
             "Restore failed",
-            lambda result: self._on_restored(folder),
+            lambda result: self._on_restored(),
         )
 
     def _do_delete(self) -> None:
